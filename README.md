@@ -408,15 +408,17 @@ For accounts whose institution sync reports the right balance but no holdings
 
 - **Search Securities**: `search_securities` finds a security by ticker or name.
 - **Create, Update, Delete**: `create_manual_holding`, `update_holding` and
-  `delete_manual_holding` write one holding at a time. Cost basis is **per
-  share**, which is how Monarch stores it. `update_holding` and
+  `delete_manual_holding` write one holding at a time. You give a cost
+  **per share**; Monarch stores the position's **total** cost, so the tools
+  send quantity × cost per share and check the result against Monarch's own
+  total. `update_holding` and
   `delete_manual_holding` refuse any holding that came from the institution
   sync (`isManual` false).
 - **Sync from Fidelity**: `sync_holdings_from_fidelity_csv` reads Fidelity's
   Portfolio > Positions > Download CSV and plans, per account, which manual
   holdings to create, update or delete, plus the CSV total against Monarch's
   balance. A ticker held in several baskets is merged (quantities and cost
-  totals summed, cost per share = total / quantity). Cash and money market
+  totals summed; the summed total is what Monarch receives). Cash and money market
   rows, pending activity and rows with no quantity are skipped. Holdings from
   the institution sync are never changed or deleted.
 

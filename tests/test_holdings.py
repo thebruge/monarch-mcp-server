@@ -155,11 +155,12 @@ class FakeMonarch:
                     {
                         "node": {
                             "id": f"agg-{h['id']}",
-                            "basis": h["quantity"]
-                            * (
+                            # Like Monarch: the aggregate's basis is the
+                            # stored total (userCostBasis is a total).
+                            "basis": (
                                 h.get("userCostBasis")
                                 if h.get("userCostBasis") is not None
-                                else h.get("costBasis", sec["currentPrice"] or 0)
+                                else h.get("costBasis", sec["currentPrice"])
                             ),
                             "holdings": [
                                 {
@@ -460,11 +461,12 @@ def _h(holding_id, ticker, qty, manual=True, user_cost=None, cost=None):
     }
 
 
-def _p(ticker, qty, cost=None, lots=1):
+def _p(ticker, qty, total=None, lots=1):
     return {
         "ticker": ticker,
         "quantity": qty,
-        "cost_basis_per_share": cost,
+        "cost_basis_total": total,
+        "cost_basis_per_share": None if total is None else total / qty,
         "lots": lots,
     }
 
@@ -649,16 +651,40 @@ class TestCreateManualHolding:
                     "input": {
                         "id": out["holding_id"],
                         "quantity": 3,
-                        "userCostBasis": 12.34,
+                        "userCostBasis": 37.02,  # 3 x 12.34: Monarch wants the total
                         "securityType": "equity",
                     }
                 },
             },
         ]
-        assert out["result"]["cost_basis_per_share"] == 12.34
-        # Monarch's own total equals quantity x per-share cost.
-        assert out["result"]["monarch_total_basis"] == pytest.approx(3 * 12.34)
-        assert out["result"]["expected_total_basis"] == round(3 * 12.34, 2)
+        assert out["result"]["cost_basis_per_share"] == pytest.approx(12.34)
+        assert out["result"]["cost_basis_total"] == 37.02
+        # Verified against Monarch's own aggregate total, not an echo.
+        assert out["result"]["monarch_basis"] == 37.02
+
+    async def test_verification_reads_monarchs_basis_not_an_echo(self, fake):
+        # If Monarch stored something other than the total sent, the
+        # aggregate basis disagrees and the write is reported unverified.
+        original = fake.gql_call
+
+        async def skewed(operation, graphql_query, variables=None):
+            result = await original(operation, graphql_query, variables)
+            if operation == "Web_GetHoldings":
+                for edge in result["portfolio"]["aggregateHoldings"]["edges"]:
+                    edge["node"]["basis"] = 1.0
+            return result
+
+        fake.gql_call = skewed
+        out = json.loads(
+            await create_manual_holding(
+                account_id="acc-ind",
+                quantity=3,
+                ticker="NVDA",
+                cost_basis_per_share=12.34,
+                dry_run=False,
+            )
+        )
+        assert out["verified"] is False and out["success"] is False
 
     async def test_rejection_reports_what_was_sent(self, fake):
         fake.reject["Common_CreateManualHolding"] = {"message": "nope", "code": "X"}
@@ -714,10 +740,11 @@ class TestUpdateHolding:
         assert out["sent"][0]["variables"]["input"] == {
             "id": "h-vti",
             "quantity": 10.0,
-            "userCostBasis": 15.67,
+            "userCostBasis": 156.7,  # 10 x 15.67
             "securityType": "etf",
         }
         assert out["result"]["quantity"] == 10.0
+        assert out["result"]["cost_basis_per_share"] == pytest.approx(15.67)
 
     async def test_needs_a_change_and_a_positive_quantity(self, fake):
         empty = json.loads(await update_holding(holding_id="h-vti"))
@@ -819,9 +846,8 @@ class TestSyncFromFidelityCsv:
         }
         assert set(tickers) == {"NVDA", "BRK.B"}
         assert tickers["NVDA"]["quantity"] == pytest.approx(52.825)
-        assert tickers["NVDA"]["userCostBasis"] == pytest.approx(
-            (832.35 + 167.84) / 52.825, abs=1e-4
-        )
+        # The CSV's merged total is sent as is.
+        assert tickers["NVDA"]["userCostBasis"] == pytest.approx(832.35 + 167.84)
         # BRKB had no cost in the CSV: created without a cost update.
         assert "userCostBasis" not in tickers["BRK.B"]
 
