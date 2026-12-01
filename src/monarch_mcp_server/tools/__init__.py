@@ -18,5 +18,6 @@ from monarch_mcp_server.tools import (  # noqa: F401
     goals,
     merchants,
     merchant_logos,
+    holdings,
     business,
 )
