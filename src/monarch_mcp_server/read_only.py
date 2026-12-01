@@ -63,6 +63,11 @@ MUTATING_TOOLS: FrozenSet[str] = frozenset(
         "merge_merchants",
         "review_recurring_stream",
         "set_merchant_logo",
+        # Investment holdings
+        "create_manual_holding",
+        "update_holding",
+        "delete_manual_holding",
+        "sync_holdings_from_fidelity_csv",
         # Session mutation. Logging out or replacing the stored session is a
         # change to durable state, and a read only deployment should not be
         # able to do it either.

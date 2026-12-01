@@ -402,6 +402,43 @@ https://muse.ai/join
 - **Get Account Holdings**: See securities and investments in investment accounts
 - **Refresh Accounts**: Request real-time data updates from financial institutions
 
+### 📈 Manual Investment Holdings
+For accounts whose institution sync reports the right balance but no holdings
+(Fidelity Basket Portfolios, for example), holdings can be kept by hand:
+
+- **Search Securities**: `search_securities` finds a security by ticker or name.
+- **Create, Update, Delete**: `create_manual_holding`, `update_holding` and
+  `delete_manual_holding` write one holding at a time. Cost basis is **per
+  share**, which is how Monarch stores it. `update_holding` and
+  `delete_manual_holding` refuse any holding that came from the institution
+  sync (`isManual` false).
+- **Sync from Fidelity**: `sync_holdings_from_fidelity_csv` reads Fidelity's
+  Portfolio > Positions > Download CSV and plans, per account, which manual
+  holdings to create, update or delete, plus the CSV total against Monarch's
+  balance. A ticker held in several baskets is merged (quantities and cost
+  totals summed, cost per share = total / quantity). Cash and money market
+  rows, pending activity and rows with no quantity are skipped. Holdings from
+  the institution sync are never changed or deleted.
+
+All four writing tools default to `dry_run=True`. A live run lists every
+operation it sent with its variables, then re-reads the account to verify the
+change.
+
+The sync needs `~/.monarch-mcp-server/fidelity_accounts.json`, mapping the
+last four digits of each Fidelity account number to a Monarch account id
+(from `get_accounts`):
+
+```json
+{
+  "1234": "123456789012345678",
+  "5678": "234567890123456789"
+}
+```
+
+Keys that are not exactly four digits are ignored, so placeholders can never
+match a real account. Fidelity accounts with no entry are listed as skipped.
+Only the last four digits of an account number are ever read into the plan.
+
 ### 💰 Transaction Access
 - **Get Transactions**: Fetch transaction data with filtering by date, account, and pagination
 - **Create Transaction**: Add new transactions to accounts
@@ -517,7 +554,7 @@ tool does not enable it or refresh institutions.
 
 ## 🛠️ Available Tools
 
-All 70 registered tools. Required parameters are listed first, optional ones
+All 77 registered tools. Required parameters are listed first, optional ones
 are marked with a trailing question mark. This table is generated from the
 live tool registry and the functions' signatures, so it does not drift.
 
@@ -528,12 +565,14 @@ live tool registry and the functions' signatures, so it does not drift.
 | `bulk_update_transactions` | Apply the same edit to many transactions in one request | `transaction_ids`, `category_id`?, `merchant_name`?, `notes`?, `goal_id`?, `needs_review`?, `business_entity_id`?, `hide_from_reports`?, `dry_run`? |
 | `categorize_transaction` | Assign a category to a transaction | `transaction_id`, `category_id` |
 | `check_auth_status` | Report the stored session and its auth mode | None |
+| `create_manual_holding` | Add a manual holding to an investment account, resolving a ticker to exactly one security (dry run default) | `account_id`, `quantity`, `ticker`?, `security_id`?, `cost_basis_per_share`?, `dry_run`? |
 | `create_transaction` | Create a new transaction in Monarch Money | `date`, `account_id`, `amount`, `merchant_name`, `category_id`, `notes`?, `update_balance`? |
 | `create_transaction_category` | Create a new transaction category | `group_id`, `transaction_category_name`, `icon`?, `rollover_enabled`?, `rollover_type`? |
 | `create_transaction_category_group` | Create an income/expense group and verify it with a fresh read | `name`, `group_type`?, `dry_run`? |
 | `create_transaction_rule` | Create a new transaction auto-categorization rule | `merchant_criteria_operator`?, `merchant_criteria_value`?, `merchant_criteria_values`?, `merchant_criteria`?, `original_statement_operator`?, `original_statement_values`?, `original_statement_criteria`?, `use_original_statement`?, `amount_operator`?, `amount_value`?, `amount_lower`?, `amount_upper`?, `amount_is_expense`?, `set_category_id`?, `set_merchant_name`?, `add_tag_ids`?, `link_goal_id`?, `hide_from_reports`?, `review_status`?, `set_business_entity_id`?, `account_ids`?, `category_ids`?, `apply_to_existing`? |
 | `create_transaction_tag` | Create a new transaction tag | `name`, `color` |
 | `debug_session_loading` | Diagnose session loading problems | None |
+| `delete_manual_holding` | Delete a manual holding; refuses holdings synced from the institution (dry run default) | `holding_id`, `account_id`?, `dry_run`? |
 | `delete_transaction` | Delete a transaction from Monarch Money | `transaction_id` |
 | `delete_transaction_rule` | Delete a transaction rule | `rule_id` |
 | `find_merchants_missing_logos` | List merchants with no logo, most transactions first (spending only and top 50 by default) | `start_date`?, `end_date`?, `include_with_logos`?, `spending_only`?, `limit`?, `min_transactions`? |
@@ -576,6 +615,7 @@ live tool registry and the functions' signatures, so it does not drift.
 | `refresh_accounts` | Request account data refresh from financial institutions | `account_ids`? |
 | `reorder_transaction_rule` | Move a transaction rule to a new position in the evaluation order | `rule_id`, `new_order` |
 | `review_recurring_stream` | Set the review status of a recurring transaction stream | `stream_id`, `review_status` |
+| `search_securities` | Search Monarch's securities by ticker or name | `query`, `limit`? |
 | `search_transactions` | Search and filter transactions with comprehensive filtering options | `search`?, `limit`?, `offset`?, `start_date`?, `end_date`?, `category_ids`?, `account_ids`?, `tag_ids`?, `has_attachments`?, `has_notes`?, `hidden_from_reports`?, `is_split`?, `is_recurring`? |
 | `set_budget_amount` | Set or update a budget amount for a category or category group | `amount`, `category_id`?, `category_group_id`?, `start_date`?, `apply_to_future`? |
 | `set_flexible_budget` | Set the all-up Flexible bucket budget (Monarch's "fixed_and_flex" system) | `amount`, `start_date`?, `apply_to_future`? |
@@ -585,9 +625,11 @@ live tool registry and the functions' signatures, so it does not drift.
 | `set_transaction_tags` | Set tags on a transaction | `transaction_id`, `tag_ids` |
 | `setup_authentication` | Get setup instructions | None |
 | `split_transaction` | Split a transaction into multiple parts with different categories/merchants | `transaction_id`, `splits` |
+| `sync_holdings_from_fidelity_csv` | Diff a Fidelity positions CSV against each mapped account's holdings and create, update or delete manual holdings to match (dry run default) | `csv_path`, `dry_run`? |
 | `update_account` | Update an account's name, balance, type or visibility settings | `account_id`, `name`?, `balance`?, `account_type`?, `account_sub_type`?, `include_in_net_worth`?, `hide_from_summary_list`?, `hide_transactions_from_reports`?, `dry_run`? |
 | `update_category` | Update an existing category's settings | `category_id`, `name`?, `icon`?, `group_id`?, `category_type`?, `exclude_from_budget`?, `budget_variability`?, `rollover_enabled`?, `rollover_start_month`?, `rollover_starting_balance`?, `rollover_frequency`?, `rollover_target_amount`?, `rollover_type`?, `confirm_rollover_reset`?, `dry_run`? |
 | `update_flex_rollover_settings` | Start a new Flex rollover period. Discards the accumulated rollover balance | `rollover_start_month`, `rollover_starting_balance`, `rollover_enabled`? |
+| `update_holding` | Change a manual holding's quantity and/or cost per share; refuses holdings synced from the institution (dry run default) | `holding_id`, `quantity`?, `cost_basis_per_share`?, `account_id`?, `dry_run`? |
 | `update_merchant` | Update a merchant's name and/or recurring transaction stream settings | `merchant_id`, `name`?, `is_recurring`?, `frequency`?, `base_date`?, `amount`?, `is_active`? |
 | `update_savings_goal` | Update a savings goal's target or monthly contribution | `goal_id`, `target_amount`?, `target_date`?, `name`?, `priority`?, `goal_type`?, `is_sinking_fund`? |
 | `update_transaction` | Update an existing transaction in Monarch Money | `transaction_id`, `category_id`?, `merchant_name`?, `goal_id`?, `amount`?, `date`?, `hide_from_reports`?, `needs_review`?, `notes`?, `owner_user_id`? |
@@ -834,6 +876,8 @@ These tools mutate your Monarch data. The list is every registered tool that wri
 
 **Merchants**: `update_merchant`, `merge_merchants`, `review_recurring_stream`, `set_merchant_logo`
 
+**Investment holdings**: `create_manual_holding`, `update_holding`, `delete_manual_holding`, `sync_holdings_from_fidelity_csv`
+
 **Session**: `monarch_login`, `monarch_login_with_token`, `monarch_logout`
 
 `update_flex_rollover_settings` discards the Flexible bucket's accumulated rollover balance and starts a fresh period. Its two destructive arguments are required rather than defaulted, and it refuses to run unless the account reports the "fixed_and_flex" budget system, but approve it manually every time.
@@ -843,6 +887,8 @@ These tools mutate your Monarch data. The list is every registered tool that wri
 Because the LLM can be influenced by data it reads back (a malicious-looking memo or merchant name in a transaction), the safest setup is to configure your MCP client to require manual approval before any mutating tool runs. In Claude Desktop and Claude Code this is the default behavior for unknown tools; keep it that way for the tools listed above rather than allow-listing them.
 
 `bulk_categorize_transactions`, `bulk_update_transactions`, `upload_account_balance_history`, `update_account` and `update_category` accept a `dry_run=True` argument that returns the planned changes without executing them, useful for previewing before approving.
+
+The investment holdings tools go further and default to `dry_run=True`, so a write only happens when `dry_run=False` is passed explicitly.
 
 `update_category` additionally requires `confirm_rollover_reset=True` before `rollover_start_month` or `rollover_starting_balance` will be applied. Those two restart a category's rollover period and discard the balance accumulated in it, which cannot be undone, so they cannot ride along unnoticed in a call that otherwise reads like a rename.
 

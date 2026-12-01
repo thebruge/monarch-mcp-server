@@ -115,6 +115,13 @@ from monarch_mcp_server.tools.merchant_logos import (  # noqa: F401
     find_merchants_missing_logos,
     set_merchant_logo,
 )
+from monarch_mcp_server.tools.holdings import (  # noqa: F401
+    search_securities,
+    create_manual_holding,
+    update_holding,
+    delete_manual_holding,
+    sync_holdings_from_fidelity_csv,
+)
 from monarch_mcp_server.tools.business import (  # noqa: F401
     get_business_entities,
     set_business_entity,
