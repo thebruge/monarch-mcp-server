@@ -456,6 +456,9 @@ It prints a summary per account and exits non-zero if any change fails to
 verify. `--report <file>` also saves the full report, including every
 operation sent.
 
+For later re-syncs from a chat, [docs/fidelity-holdings-resync.md](docs/fidelity-holdings-resync.md)
+is a runbook to give your assistant: dry run, review, then apply.
+
 ### 💰 Transaction Access
 - **Get Transactions**: Fetch transaction data with filtering by date, account, and pagination
 - **Create Transaction**: Add new transactions to accounts
