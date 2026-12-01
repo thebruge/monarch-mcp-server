@@ -616,11 +616,15 @@ class TestCreateManualHolding:
         ]
         assert fake.write_ops() == []
 
-    async def test_warns_when_the_security_is_already_held(self, fake):
+    async def test_refuses_when_the_security_is_already_held(self, fake):
         out = json.loads(
-            await create_manual_holding(account_id="acc-ind", quantity=1, ticker="VTI")
+            await create_manual_holding(
+                account_id="acc-ind", quantity=1, ticker="VTI", dry_run=False
+            )
         )
-        assert "already holds" in out["warning"]
+        assert out["refused"] is True and "update_holding" in out["message"]
+        assert out["existing_holdings_of_security"][0]["holding_id"] == "h-vti"
+        assert fake.write_ops() == []
 
     async def test_live_creates_then_sets_cost_and_verifies(self, fake):
         out = json.loads(
