@@ -580,6 +580,35 @@ class TestCreateManualHolding:
         assert out["security"]["security_id"] == "s-brkb"
         assert out["security"]["ticker"] == "BRK.B"
 
+    async def test_ambiguous_ticker_already_held_points_to_the_holding(self, fake):
+        # Two Berkshire B records; the account already holds one of them.
+        brk_dash = {
+            "id": "s-brk-dash",
+            "ticker": "BRK-B",
+            "name": "Berkshire Hathaway Inc.",
+            "type": "equity",
+            "currentPrice": 574.12,
+        }
+        with patch.dict(SECURITIES, {"s-brk-dash": brk_dash}):
+            fake.holdings["acc-ind"].append(
+                {
+                    "id": "h-brk",
+                    "security_id": "s-brkb",
+                    "isManual": True,
+                    "quantity": 10.0,
+                    "userCostBasis": 2970.82,
+                }
+            )
+            out = json.loads(
+                await create_manual_holding(
+                    account_id="acc-ind", quantity=10, ticker="BRKB", dry_run=False
+                )
+            )
+        assert out["refused"] is True and "already holds" in out["message"]
+        assert "BRK.B" in out["message"]
+        assert out["existing_holdings_of_security"][0]["holding_id"] == "h-brk"
+        assert fake.write_ops() == []
+
     async def test_only_a_placeholder_match_is_refused(self, fake):
         out = json.loads(
             await create_manual_holding(

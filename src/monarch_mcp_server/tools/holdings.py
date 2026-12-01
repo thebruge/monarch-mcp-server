@@ -872,6 +872,26 @@ async def create_manual_holding(
             try:
                 security = await resolve_ticker(client, ticker)
             except SecurityResolutionError as e:
+                # If the account already holds one of the candidates (e.g.
+                # BRK.B for Fidelity's "BRKB"), that is the useful answer.
+                candidate_ids = {str(c["security_id"]) for c in e.candidates}
+                held = [
+                    h
+                    for h in await fetch_account_holdings(client, account_id)
+                    if str(h["security_id"]) in candidate_ids
+                ]
+                if len(held) == 1:
+                    return json_success(
+                        {
+                            "success": False,
+                            "refused": True,
+                            "message": "The account already holds this security "
+                            f"as {held[0]['ticker']}, and Monarch allows only one "
+                            "holding per security per account. Use update_holding "
+                            "on the existing holding instead.",
+                            "existing_holdings_of_security": [_holding_view(held[0])],
+                        }
+                    )
                 return json_success(
                     {
                         "success": False,
