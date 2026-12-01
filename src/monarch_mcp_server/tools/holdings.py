@@ -16,9 +16,13 @@ app.monarch.com on 2026-11-30):
 - ``Web_GetHoldings`` (the read the web client fires after every write) is
   used to look holdings up before a write and to verify the result after it.
 
-``userCostBasis`` is per share: Monarch defaults a new holding's cost basis
-to one share's current price and leaves it unchanged when the quantity
-changes. Fidelity's CSV gives a total, so the sync divides by quantity.
+``userCostBasis`` is the position's TOTAL cost, not a per-share figure.
+Confirmed live on 2026-11-30: after sending ``userCostBasis: 351.385`` for
+0.426 shares, the aggregate's ``basis`` read back as 351.385, and a holding
+synced from the institution shows ``basis`` = quantity x cost per share. The
+tools therefore take a cost per share, send ``quantity x cost per share``,
+and report per share as total / quantity. Verification compares Monarch's
+own ``basis`` total, not an echo of the value sent.
 
 Only manual holdings are ever modified. Holdings that arrive through an
 institution sync (``isManual`` false) are refused by every write path here.
@@ -52,8 +56,8 @@ SEARCH_LIMIT = 10
 MAX_CSV_BYTES = 5 * 1024 * 1024
 # Fidelity reports quantities to 3 decimals; Monarch stores floats.
 QTY_TOLERANCE = 1e-6
-# Cost basis per share is compared to the cent.
-COST_TOLERANCE = 0.005
+# Total cost basis is compared to the cent.
+COST_TOLERANCE = 0.01
 
 # ---------------------------------------------------------------------------
 # GraphQL constants (operation names and shapes match the web client)
@@ -384,6 +388,8 @@ def merge_positions(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for entry in merged.values():
         entry["quantity"] = round(entry["quantity"], 6)
         total = entry["cost_basis_total"]
+        if total is not None:
+            entry["cost_basis_total"] = total = round(total, 2)
         entry["cost_basis_per_share"] = (
             _round_cost(total / entry["quantity"])
             if total is not None and entry["quantity"]
@@ -469,12 +475,23 @@ async def fetch_account_holdings(client: Any, account_id: str) -> List[Dict[str,
     return holdings
 
 
-def _effective_cost(holding: Dict[str, Any]) -> Optional[float]:
-    """The per-share cost Monarch shows: the user's override, else its default."""
+def _effective_total(holding: Dict[str, Any]) -> Optional[float]:
+    """Total cost basis Monarch uses: the user's override, else its default."""
     value = holding.get("user_cost_basis")
     if value is None:
         value = holding.get("cost_basis")
     return None if value is None else float(value)
+
+
+def _per_share(total: Optional[float], quantity: Optional[float]) -> Optional[float]:
+    if total is None or not quantity:
+        return None
+    return _round_cost(total / quantity)
+
+
+def total_from_per_share(quantity: float, per_share: float) -> float:
+    """What ``userCostBasis`` must carry for a given cost per share."""
+    return round(quantity * per_share, 2)
 
 
 async def _accounts_by_id(client: Any) -> Dict[str, Dict[str, Any]]:
@@ -564,14 +581,18 @@ async def resolve_ticker(client: Any, ticker: str) -> Dict[str, Any]:
         # a prefix search for "BRKB" cannot reach "BRK.B": it finds at most a
         # placeholder whose ticker is literally "BRKB". Search the root too
         # and match ignoring punctuation.
-        more = await search_security_rows(client, wanted[:-1])
+        root, last = wanted[:-1], wanted[-1]
         seen = {r["security_id"] for r in exact}
-        exact += [
-            r
-            for r in more
-            if normalize_ticker(r["ticker"]) == wanted and r["security_id"] not in seen
-        ]
-        rows = rows + more
+        for variant in (f"{root}.{last}", f"{root}-{last}", root):
+            more = await search_security_rows(client, variant)
+            for r in more:
+                if (
+                    normalize_ticker(r["ticker"]) == wanted
+                    and r["security_id"] not in seen
+                ):
+                    seen.add(r["security_id"])
+                    exact.append(r)
+            rows = rows + more
     priced = [r for r in exact if not _is_placeholder(r)]
     if len(priced) == 1:
         return priced[0]
@@ -687,29 +708,34 @@ def _holding_view(h: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         "ticker": h["ticker"],
         "is_manual": h["is_manual"],
         "quantity": h["quantity"],
-        "cost_basis_per_share": _effective_cost(h),
+        "cost_basis_total": _effective_total(h),
+        "cost_basis_per_share": _per_share(_effective_total(h), h["quantity"]),
     }
     if h.get("total_basis") is not None:
-        # Monarch's own total. If cost basis is per share (as the web client
-        # captures show), this equals quantity x cost_basis_per_share.
-        view["monarch_total_basis"] = h["total_basis"]
-        cost = _effective_cost(h)
-        if cost is not None and h.get("quantity") is not None:
-            view["expected_total_basis"] = round(h["quantity"] * cost, 2)
+        # The aggregate's own total, read independently of userCostBasis.
+        view["monarch_basis"] = h["total_basis"]
     return view
 
 
 def _matches(
-    h: Optional[Dict[str, Any]], quantity: float, cost: Optional[float]
+    h: Optional[Dict[str, Any]], quantity: float, total: Optional[float]
 ) -> bool:
+    """Whether a re-read holding shows the quantity and total cost sent.
+
+    The cost check uses the aggregate's ``basis`` when Monarch reports one
+    for this holding, so a wrong interpretation of ``userCostBasis`` fails
+    here instead of passing as an echo of the value that was sent.
+    """
     if h is None or h.get("quantity") is None:
         return False
     if abs(h["quantity"] - quantity) > QTY_TOLERANCE:
         return False
-    if cost is not None:
+    if total is None:
+        return True
+    actual = h.get("total_basis")
+    if actual is None:
         actual = h.get("user_cost_basis")
-        return actual is not None and abs(actual - cost) <= COST_TOLERANCE
-    return True
+    return actual is not None and abs(actual - total) <= COST_TOLERANCE
 
 
 def _refuse_plaid(holding: Dict[str, Any], tool: str) -> Optional[str]:
@@ -798,8 +824,9 @@ async def create_manual_holding(
     call is refused and lists the candidates so you can pass security_id.
 
     Monarch's create takes no cost basis. When cost_basis_per_share is
-    given, the holding is created and then updated with it, which is what
-    the web app does too. Without it Monarch uses today's price per share.
+    given, the holding is created and then updated with the total cost
+    (quantity x cost_basis_per_share), since Monarch's userCostBasis is a
+    total. Without it Monarch fills in a default.
 
     With dry_run=True (the default) nothing is written: the tool resolves the
     security and shows the request it would send. With dry_run=False it
@@ -811,7 +838,8 @@ async def create_manual_holding(
         quantity: Number of shares, greater than zero.
         ticker: Ticker to resolve, e.g. "VTI".
         security_id: Monarch security id (from search_securities).
-        cost_basis_per_share: Optional cost per share (not the total).
+        cost_basis_per_share: Optional cost per share. The tool sends
+            quantity x this as the total Monarch stores.
         dry_run: Preview only (default True).
 
     Returns:
@@ -879,12 +907,18 @@ async def create_manual_holding(
             for h in await fetch_account_holdings(client, account_id)
             if str(h["security_id"]) == str(security["security_id"])
         ]
+        cost_total = (
+            None
+            if cost_basis_per_share is None
+            else total_from_per_share(quantity, cost_basis_per_share)
+        )
         report: Dict[str, Any] = {
             "account_id": str(account_id),
             "account_name": account.get("displayName"),
             "security": security,
             "quantity": quantity,
             "cost_basis_per_share": cost_basis_per_share,
+            "cost_basis_total": cost_total,
             "existing_holdings_of_security": [_holding_view(h) for h in existing],
         }
         if existing:
@@ -909,14 +943,14 @@ async def create_manual_holding(
                     },
                 )
             ]
-            if cost_basis_per_share is not None:
+            if cost_total is not None:
                 report["would_send"].append(
                     _sent(
                         "Common_UpdateHolding",
                         update_input(
                             "<new holding id>",
                             quantity,
-                            cost_basis_per_share,
+                            cost_total,
                             security["type"],
                         ),
                     )
@@ -927,17 +961,15 @@ async def create_manual_holding(
             client, account_id, security["security_id"], quantity
         )
         sent.append(create_sent)
-        if cost_basis_per_share is not None:
+        if cost_total is not None:
             sent.append(
                 await send_update(
                     client,
-                    update_input(
-                        holding_id, quantity, cost_basis_per_share, security["type"]
-                    ),
+                    update_input(holding_id, quantity, cost_total, security["type"]),
                 )
             )
         after = await find_holding(client, holding_id, account_id)
-        verified = _matches(after, quantity, cost_basis_per_share)
+        verified = _matches(after, quantity, cost_total)
         report.update(
             {
                 "success": verified,
@@ -971,12 +1003,16 @@ async def update_holding(
 
     Monarch's update always takes the quantity, the cost basis and the
     security type together, so the holding is read first and the value you
-    are not changing is resent as it is.
+    are not changing is resent as it is. Monarch stores the cost basis as a
+    total: cost_basis_per_share is sent as new quantity x cost per share.
+    Changing only the quantity keeps the stored total (as Monarch's own
+    editor does), so the cost per share changes with it; pass
+    cost_basis_per_share as well to keep a per-share figure.
 
     Args:
         holding_id: Holding id (from get_account_holdings or the sync plan).
         quantity: New number of shares, greater than zero.
-        cost_basis_per_share: New cost per share (not the total).
+        cost_basis_per_share: New cost per share; sent as a total.
         account_id: Optional account holding it; skips scanning every
             investment account to find the holding.
         dry_run: Preview only (default True).
@@ -1012,19 +1048,23 @@ async def update_holding(
             return refused
 
         new_quantity = holding["quantity"] if quantity is None else quantity
-        new_cost = (
+        new_total = (
             holding["user_cost_basis"]
             if cost_basis_per_share is None
-            else cost_basis_per_share
+            else total_from_per_share(new_quantity, cost_basis_per_share)
         )
         variables = update_input(
-            holding["holding_id"], new_quantity, new_cost, holding["security_type"]
+            holding["holding_id"], new_quantity, new_total, holding["security_type"]
         )
         report: Dict[str, Any] = {
             "holding_id": holding["holding_id"],
             "account_id": holding["account_id"],
             "before": _holding_view(holding),
-            "requested": {"quantity": new_quantity, "cost_basis_per_share": new_cost},
+            "requested": {
+                "quantity": new_quantity,
+                "cost_basis_total": new_total,
+                "cost_basis_per_share": _per_share(new_total, new_quantity),
+            },
         }
         if dry_run:
             report["dry_run"] = True
@@ -1033,7 +1073,7 @@ async def update_holding(
 
         sent.append(await send_update(client, variables))
         after = await find_holding(client, holding["holding_id"], holding["account_id"])
-        verified = _matches(after, new_quantity, new_cost)
+        verified = _matches(after, new_quantity, new_total)
         report.update(
             {
                 "success": verified,
@@ -1152,6 +1192,7 @@ def plan_account(
         base = {
             "ticker": pos["ticker"],
             "quantity": pos["quantity"],
+            "cost_basis_total": pos["cost_basis_total"],
             "cost_basis_per_share": pos["cost_basis_per_share"],
             "lots": pos["lots"] if pos["lots"] > 1 else None,
         }
@@ -1177,11 +1218,10 @@ def plan_account(
         elif manual:
             h = manual[0]
             qty_changed = abs((h["quantity"] or 0) - pos["quantity"]) > QTY_TOLERANCE
-            current_cost = _effective_cost(h)
-            cost_changed = pos["cost_basis_per_share"] is not None and (
+            current_total = _effective_total(h)
+            cost_changed = pos["cost_basis_total"] is not None and (
                 h.get("user_cost_basis") is None
-                or abs(h["user_cost_basis"] - pos["cost_basis_per_share"])
-                > COST_TOLERANCE
+                or abs(h["user_cost_basis"] - pos["cost_basis_total"]) > COST_TOLERANCE
             )
             plan.append(
                 {
@@ -1190,7 +1230,10 @@ def plan_account(
                     "holding_id": h["holding_id"],
                     "security_type": h["security_type"],
                     "current_quantity": h["quantity"],
-                    "current_cost_basis_per_share": current_cost,
+                    "current_cost_basis_total": current_total,
+                    "current_cost_basis_per_share": _per_share(
+                        current_total, h["quantity"]
+                    ),
                     "changes": (
                         [
                             c
@@ -1241,7 +1284,7 @@ def plan_account(
                         "ticker": h["ticker"],
                         "holding_id": h["holding_id"],
                         "current_quantity": h["quantity"],
-                        "current_cost_basis_per_share": _effective_cost(h),
+                        "current_cost_basis_total": _effective_total(h),
                     }
                 )
     return plan
@@ -1279,8 +1322,8 @@ async def _execute_row(
         return [await send_delete(client, row["holding_id"])]
     if row["action"] == "update":
         cost = (
-            row["cost_basis_per_share"]
-            if row["cost_basis_per_share"] is not None
+            row["cost_basis_total"]
+            if row["cost_basis_total"] is not None
             else row.get("_user_cost_basis")
         )
         return [
@@ -1297,14 +1340,14 @@ async def _execute_row(
     )
     row["holding_id"] = holding_id
     sent.append(create_sent)
-    if row["cost_basis_per_share"] is not None:
+    if row["cost_basis_total"] is not None:
         sent.append(
             await send_update(
                 client,
                 update_input(
                     holding_id,
                     row["quantity"],
-                    row["cost_basis_per_share"],
+                    row["cost_basis_total"],
                     row["security_type"],
                 ),
             )
@@ -1317,7 +1360,7 @@ def _verify_row(row: Dict[str, Any], after: Dict[str, Dict[str, Any]]) -> None:
     if row["action"] == "delete":
         row["verified"] = h is None
         return
-    expected_cost = row["cost_basis_per_share"]
+    expected_cost = row["cost_basis_total"]
     if expected_cost is None and row["action"] == "update":
         expected_cost = row.get("_user_cost_basis")
     row["verified"] = _matches(h, row["quantity"], expected_cost)
@@ -1340,12 +1383,14 @@ async def sync_holdings_from_fidelity_csv(csv_path: str, dry_run: bool = True) -
     holdings:
       - create: in the CSV, no holding yet (the ticker must resolve to
         exactly one security, else the row is skipped).
-      - update: a manual holding whose quantity or cost per share differs.
+      - update: a manual holding whose quantity or total cost differs.
       - delete: a manual holding that is not in the CSV.
       - unchanged / skipped: everything else, with the reason.
     Holdings synced from the institution (isManual false) are never changed
     or deleted. A ticker in several Fidelity baskets is merged: quantities
-    and cost totals are summed and cost per share is total / quantity. Core
+    and cost totals are summed. Monarch stores the total cost, so the CSV's
+    total is sent as is; cost per share (total / quantity) is shown for
+    reading only. Core
     cash and money market rows, pending activity and rows with no quantity
     are skipped, since the synced balance already includes cash.
 
