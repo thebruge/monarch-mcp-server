@@ -922,11 +922,18 @@ async def create_manual_holding(
             "existing_holdings_of_security": [_holding_view(h) for h in existing],
         }
         if existing:
-            report["warning"] = (
-                "The account already holds this security; creating another "
-                "holding adds a second line rather than changing the first. Use "
-                "update_holding to change an existing manual holding."
+            # Monarch refuses this itself ("An account cannot have multiple
+            # holdings of the same security"), so say so before sending.
+            report.update(
+                {
+                    "success": False,
+                    "refused": True,
+                    "message": "The account already holds this security, and "
+                    "Monarch allows only one holding per security per account. "
+                    "Use update_holding on the existing holding instead.",
+                }
             )
+            return json_success(report)
 
         if dry_run:
             report["dry_run"] = True
