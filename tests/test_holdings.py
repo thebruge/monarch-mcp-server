@@ -71,6 +71,22 @@ SECURITIES = {
         "type": "equity",
         "currentPrice": 354.00,
     },
+    # Monarch has a placeholder record named after Berkshire B's CUSIP whose
+    # ticker is literally "BRKB", and it has no price.
+    "s-brkb-cusip": {
+        "id": "s-brkb-cusip",
+        "ticker": "BRKB",
+        "name": "Cusip 084670702000",
+        "type": "equity",
+        "currentPrice": None,
+    },
+    "s-ph": {
+        "id": "s-ph",
+        "ticker": "ZZPH",
+        "name": "Cusip 000000000000",
+        "type": "equity",
+        "currentPrice": None,
+    },
     "s-dup1": {
         "id": "s-dup1",
         "ticker": "DUP",
@@ -139,6 +155,12 @@ class FakeMonarch:
                     {
                         "node": {
                             "id": f"agg-{h['id']}",
+                            "basis": h["quantity"]
+                            * (
+                                h.get("userCostBasis")
+                                if h.get("userCostBasis") is not None
+                                else h.get("costBasis", sec["currentPrice"] or 0)
+                            ),
                             "holdings": [
                                 {
                                     "id": h["id"],
@@ -549,6 +571,22 @@ class TestCreateManualHolding:
         assert {c["security_id"] for c in out["candidates"]} == {"s-dup1", "s-dup2"}
         assert fake.write_ops() == []
 
+    async def test_placeholder_loses_to_the_priced_class_share(self, fake):
+        out = json.loads(
+            await create_manual_holding(account_id="acc-ind", quantity=1, ticker="BRKB")
+        )
+        assert out["security"]["security_id"] == "s-brkb"
+        assert out["security"]["ticker"] == "BRK.B"
+
+    async def test_only_a_placeholder_match_is_refused(self, fake):
+        out = json.loads(
+            await create_manual_holding(
+                account_id="acc-ind", quantity=1, ticker="ZZPH", dry_run=False
+            )
+        )
+        assert out["refused"] is True and "placeholder" in out["message"]
+        assert fake.write_ops() == []
+
     async def test_prefix_only_match_is_refused(self, fake):
         # "VTIA" prefix-matches VTIAX but is not its ticker.
         out = json.loads(
@@ -618,6 +656,9 @@ class TestCreateManualHolding:
             },
         ]
         assert out["result"]["cost_basis_per_share"] == 12.34
+        # Monarch's own total equals quantity x per-share cost.
+        assert out["result"]["monarch_total_basis"] == pytest.approx(3 * 12.34)
+        assert out["result"]["expected_total_basis"] == round(3 * 12.34, 2)
 
     async def test_rejection_reports_what_was_sent(self, fake):
         fake.reject["Common_CreateManualHolding"] = {"message": "nope", "code": "X"}

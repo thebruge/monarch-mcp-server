@@ -101,6 +101,7 @@ query Web_GetHoldings($input: PortfolioInput) {
           id
           quantity
           costBasis
+          basis
           totalValue
           holdings {
             id
@@ -444,7 +445,11 @@ async def fetch_account_holdings(client: Any, account_id: str) -> List[Dict[str,
     for edge in edges:
         node = edge.get("node") or {}
         security = node.get("security") or {}
-        for h in node.get("holdings") or []:
+        node_holdings = node.get("holdings") or []
+        # The aggregate's ``basis`` is a total for the whole position. It is
+        # only attributable to one holding when the node has just one.
+        node_basis = node.get("basis") if len(node_holdings) == 1 else None
+        for h in node_holdings:
             holdings.append(
                 {
                     "holding_id": h.get("id"),
@@ -458,6 +463,7 @@ async def fetch_account_holdings(client: Any, account_id: str) -> List[Dict[str,
                     "security_id": security.get("id"),
                     "security_type": security.get("type") or h.get("type"),
                     "current_price": security.get("currentPrice"),
+                    "total_basis": node_basis,
                 }
             )
     return holdings
@@ -533,29 +539,54 @@ class SecurityResolutionError(ValueError):
         self.candidates = candidates
 
 
+def _is_placeholder(row: Dict[str, Any]) -> bool:
+    return row.get("current_price") is None or bool(
+        re.match(r"cusip\b", (row.get("name") or "").strip(), re.I)
+    )
+
+
 async def resolve_ticker(client: Any, ticker: str) -> Dict[str, Any]:
     """Resolve a ticker to exactly one security, or raise.
 
     Search is a popularity-ranked prefix match ("VTI" also returns VTIAX and
     VTIP), so only an exact ticker match counts, and two exact matches are
     refused rather than guessed between.
+
+    Placeholder securities (no current price, or named after a CUSIP such as
+    "Cusip 084670702000") lose to a priced match and are never chosen on
+    their own, since a holding of one would be valued at $0.
     """
-    rows = await search_security_rows(client, ticker)
     wanted = normalize_ticker(ticker)
+    rows = await search_security_rows(client, ticker)
     exact = [r for r in rows if normalize_ticker(r["ticker"]) == wanted]
-    if not exact and len(wanted) >= 3:
+    if all(_is_placeholder(r) for r in exact) and len(wanted) >= 3:
         # Fidelity writes class shares without the dot (BRKB for BRK.B), and
-        # a prefix search for "BRKB" cannot reach "BRK.B". Search the root
-        # instead and match ignoring punctuation.
-        rows = await search_security_rows(client, wanted[:-1])
-        exact = [r for r in rows if normalize_ticker(r["ticker"]) == wanted]
-    if len(exact) == 1:
-        return exact[0]
+        # a prefix search for "BRKB" cannot reach "BRK.B": it finds at most a
+        # placeholder whose ticker is literally "BRKB". Search the root too
+        # and match ignoring punctuation.
+        more = await search_security_rows(client, wanted[:-1])
+        seen = {r["security_id"] for r in exact}
+        exact += [
+            r
+            for r in more
+            if normalize_ticker(r["ticker"]) == wanted and r["security_id"] not in seen
+        ]
+        rows = rows + more
+    priced = [r for r in exact if not _is_placeholder(r)]
+    if len(priced) == 1:
+        return priced[0]
+    if not priced and exact:
+        raise SecurityResolutionError(
+            f"Ticker {ticker!r} only matches placeholder securities with no "
+            "price; pass security_id if one of them is really right",
+            exact,
+        )
     if not exact:
         raise SecurityResolutionError(
             f"No security with ticker {ticker!r} found; pass security_id instead",
             rows,
         )
+    exact = priced
     raise SecurityResolutionError(
         f"Ticker {ticker!r} matches {len(exact)} securities; pass security_id "
         "to choose one",
@@ -651,13 +682,21 @@ async def send_delete(client: Any, holding_id: str) -> Dict[str, Any]:
 def _holding_view(h: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if h is None:
         return None
-    return {
+    view: Dict[str, Any] = {
         "holding_id": h["holding_id"],
         "ticker": h["ticker"],
         "is_manual": h["is_manual"],
         "quantity": h["quantity"],
         "cost_basis_per_share": _effective_cost(h),
     }
+    if h.get("total_basis") is not None:
+        # Monarch's own total. If cost basis is per share (as the web client
+        # captures show), this equals quantity x cost_basis_per_share.
+        view["monarch_total_basis"] = h["total_basis"]
+        cost = _effective_cost(h)
+        if cost is not None and h.get("quantity") is not None:
+            view["expected_total_basis"] = round(h["quantity"] * cost, 2)
+    return view
 
 
 def _matches(
