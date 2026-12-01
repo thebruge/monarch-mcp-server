@@ -441,6 +441,21 @@ Keys that are not exactly four digits are ignored, so placeholders can never
 match a real account. Fidelity accounts with no entry are listed as skipped.
 Only the last four digits of an account number are ever read into the plan.
 
+A first sync of a whole positions file can take several minutes (a security
+search per new ticker and two writes per new holding), which is longer than
+MCP clients usually wait for one tool call. `sync_fidelity_holdings.py` runs
+the same sync from the command line, using the session saved by
+`login_setup.py`:
+
+```bash
+uv run python sync_fidelity_holdings.py ~/Downloads/Portfolio_Positions.csv          # dry run
+uv run python sync_fidelity_holdings.py ~/Downloads/Portfolio_Positions.csv --live   # apply
+```
+
+It prints a summary per account and exits non-zero if any change fails to
+verify. `--report <file>` also saves the full report, including every
+operation sent.
+
 ### 💰 Transaction Access
 - **Get Transactions**: Fetch transaction data with filtering by date, account, and pagination
 - **Create Transaction**: Add new transactions to accounts
